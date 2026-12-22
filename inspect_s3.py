@@ -1,4 +1,5 @@
 """Scan the Civil STAC test bucket and save a STAC catalog to S3."""
+#inspect_s3.py
 
 from os import environ, fspath
 from pathlib import Path
@@ -10,7 +11,7 @@ from pystac.stac_io import DefaultStacIO
 from rasterio.session import AWSSession
 from dotenv import load_dotenv
 
-from stac_items import item_from_geotiff
+from stac_items import item_from_geotiff, item_from_ifc
 
 # Load settings from the local .env file
 load_dotenv(Path(__file__).resolve().with_name(".env"))
@@ -52,39 +53,78 @@ def iter_tiffs(s3, bucket, prefix):
             if obj["Key"].lower().endswith((".tif", ".tiff")):
                 yield obj
 
+# Find and yield all IFCs in S3 projects folder
+def iter_ifcs(s3, bucket, prefix):
+    paginator = s3.get_paginator("list_objects_v2")
+    pages = paginator.paginate(Bucket=bucket, Prefix=prefix)
+
+    for page in pages:
+        for obj in page.get("Contents", []):
+            if obj["Key"].lower().endswith(".ifc"):
+                yield obj
+
 
 def build_catalog():
     # Connect to S3 and start an empty STAC catalog
     session = boto3.Session(region_name=REGION)
     s3 = session.client("s3")
+
     catalog = pystac.Catalog(
         id="civil-stac",
-        description="Test catalog for the Civil STAC S3 GeoTIFF fixtures.",
+        description="STAC catalog for civil infrastructure assets.",
     )
-    created = 0
-    missing_crs = 0
 
-    # Read each TIFF from S3 and turn it into a STAC item
+    tiffs_found = 0
+    ifcs_found = 0
+    created = 0
+    skipped = 0
+
+    # Read each TIFF from S3 and turn it into a STAC Item
     with rasterio.Env(AWSSession(session)):
         for obj in iter_tiffs(s3, BUCKET, PREFIX):
+            tiffs_found += 1
+
             key = obj["Key"]
             uri = f"s3://{BUCKET}/{key}"
-            item = item_from_geotiff(uri, key, obj["LastModified"])
+
+            item = item_from_geotiff(
+                uri, key, obj["LastModified"]
+            )
 
             # Skip files missing CRS
             if item is None:
-                missing_crs += 1
+                skipped += 1
                 print(f"SKIPPED {key}: missing CRS")
                 continue
 
-            # Add valid items to the catalog and log bounds, CRS
+            # Add valid TIFF Items to the catalog
             catalog.add_item(item)
             created += 1
+
             print(f"CATALOGED {key}")
             print(f"  Bounds (longitude/latitude): {item.bbox}")
             print(f"  Original file: {item.assets['data'].href}")
 
-    # Save the finished catalog and items to S3
+
+    # Catalog original IFC assets
+    for obj in iter_ifcs(s3, BUCKET, PREFIX):
+        ifcs_found += 1
+
+        key = obj["Key"]
+
+        item = item_from_ifc(
+            s3, BUCKET, key, obj["LastModified"]
+        )
+
+        catalog.add_item(item)
+        created += 1
+
+        print(f"CATALOGED {key}")
+        print(f"  Original file: {item.assets['data'].href}")
+        print("  Georeferencing: pending")
+
+
+    # Save the finished catalog and Items to S3
     catalog.normalize_and_save(
         OUTPUT,
         catalog_type=pystac.CatalogType.SELF_CONTAINED,
@@ -92,7 +132,10 @@ def build_catalog():
     )
 
     print(
-        f"\n{created + missing_crs} TIFFs found, "
-        f"{created} Items saved, {missing_crs} missing CRS."
+        f"\n{tiffs_found} TIFFs found, "
+        f"{ifcs_found} IFCs found, "
+        f"{created} Items saved, "
+        f"{skipped} skipped."
     )
+
     print(f"Catalog: {OUTPUT}catalog.json")
